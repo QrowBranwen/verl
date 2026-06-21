@@ -83,6 +83,7 @@ class HFModelConfig(BaseConfig):
         "local_hf_config_path",
         "local_tokenizer_path",
         "mtp",
+        "shared_value",
     }
 
     path: str = MISSING

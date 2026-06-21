@@ -96,6 +96,15 @@ class CausalLMWithValueHead(nn.Module):
         super().__init__()
         self.base = base
         self.config = base.config
+        # Surface attributes that FSDP wrap policies / transformers code paths
+        # discover via getattr on the top-level module (so FSDP can locate the
+        # transformer layer classes without unwrapping).
+        no_split = getattr(base, "_no_split_modules", None)
+        if no_split is not None:
+            self._no_split_modules = no_split
+        for attr in ("supports_gradient_checkpointing", "main_input_name"):
+            if hasattr(base, attr):
+                setattr(self, attr, getattr(base, attr))
         hidden_size = base.config.hidden_size
         self.value_head = nn.Linear(hidden_size, 1, bias=False)
         if value_head_init_std == 0.0:
@@ -130,6 +139,28 @@ class CausalLMWithValueHead(nn.Module):
     def tie_weights(self) -> None:
         if hasattr(self.base, "tie_weights"):
             self.base.tie_weights()
+
+    def can_generate(self) -> bool:
+        # HF utilities probe this when deciding whether to write a
+        # generation_config alongside the model. The wrapper exposes the same
+        # answer as the underlying CausalLM.
+        if hasattr(self.base, "can_generate"):
+            return bool(self.base.can_generate())
+        return False
+
+    @property
+    def generation_config(self):
+        return getattr(self.base, "generation_config", None)
+
+    @generation_config.setter
+    def generation_config(self, value):
+        self.base.generation_config = value
+
+    def save_pretrained(self, *args, **kwargs):
+        # Delegating save_pretrained to the underlying base CausalLM strips
+        # the value head — that's intentional for hf_model checkpoint export
+        # (rollout / downstream SFT only want the original CausalLM keys).
+        return self.base.save_pretrained(*args, **kwargs)
 
     def forward(
         self,

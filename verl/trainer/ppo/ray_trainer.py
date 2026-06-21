@@ -1253,8 +1253,9 @@ class RayPPOTrainer:
         batch_td = batch.to_tensordict()
         batch_td = left_right_2_no_padding(batch_td)
         tu.assign_non_tensor(batch_td, compute_loss=False, calculate_entropy=False)
+        # compute_values is registered without blocking=False, so it returns
+        # the materialized output directly (mirror of compute_log_prob).
         output = self.actor_rollout_wg.compute_values(batch_td)
-        output = output.get() if hasattr(output, "get") else output
         values = tu.get(output, "values")
         values = no_padding_2_padding(values, batch_td)
         values = tu.get_tensordict({"values": values.float()})
