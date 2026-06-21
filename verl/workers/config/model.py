@@ -92,7 +92,7 @@ class HFModelConfig(BaseConfig):
     tokenizer_path: Optional[str] = None
     local_tokenizer_path: Optional[str] = None
 
-    # model type, e.g., "language_model", "value_model"
+    # model type, e.g., "language_model", "value_model", "actor_critic"
     model_type: str = "language_model"
 
     # whether to load tokenizer. This is useful when we only want to load model config

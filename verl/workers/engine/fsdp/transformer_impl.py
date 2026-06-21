@@ -255,6 +255,36 @@ class FSDPEngine(BaseEngine):
                     config=self.model_config.hf_config,
                     trust_remote_code=self.model_config.trust_remote_code,
                 )
+            elif self.model_config.model_type == "actor_critic":
+                # Shared-backbone actor-critic: build a plain AutoModelForCausalLM,
+                # apply monkey patches on it (so fused-kernel / ulysses-SP / remove-padding
+                # patches stay class-level on the base CausalLM), then wrap it.
+                from transformers import AutoModelForCausalLM
+
+                from verl.models.shared_actor_critic import CausalLMWithValueHead
+
+                _UNSUPPORTED_HF_MODEL_TYPES = {
+                    "qwen2_5_vl",
+                    "qwen2_vl",
+                    "qwen3_vl",
+                    "qwen3_vl_moe",
+                    "qwen3_5",
+                    "qwen3_5_moe",
+                    "glm4v",
+                    "kimi_vl",
+                }
+                hf_model_type = getattr(self.model_config.hf_config, "model_type", None)
+                assert hf_model_type not in _UNSUPPORTED_HF_MODEL_TYPES, (
+                    f"actor_critic model_type does not support VLM/MoE arch '{hf_model_type}' "
+                    "in the first version; only dense decoder-only models are supported."
+                )
+
+                base = AutoModelForCausalLM.from_pretrained(
+                    pretrained_model_name_or_path=self.model_config.local_path,
+                    torch_dtype=torch_dtype,
+                    config=self.model_config.hf_config,
+                    trust_remote_code=self.model_config.trust_remote_code,
+                )
             else:
                 from verl.utils.model import load_valuehead_model
 
@@ -272,13 +302,18 @@ class FSDPEngine(BaseEngine):
                     trust_remote_code=self.model_config.trust_remote_code,
                 )
 
+            # The model targeted by monkey patch is the base CausalLM (so fused-kernel
+            # forward stays on the base class). For actor_critic we patch base first
+            # and wrap afterwards, so the wrapper sees the patched base behavior.
+            patch_target = base if self.model_config.model_type == "actor_critic" else module
+
             use_liger = self.model_config.use_liger
             # Apply Liger kernel; disable fused_linear_cross_entropy (conflicts with verl's forward patching)
             if use_liger:
                 from liger_kernel.transformers.monkey_patch import _apply_liger_kernel_to_instance
 
                 _apply_liger_kernel_to_instance(
-                    model=module,
+                    model=patch_target,
                     fused_linear_cross_entropy=False,
                     swiglu=True,
                 )
@@ -290,12 +325,22 @@ class FSDPEngine(BaseEngine):
 
             use_fused_kernels = self.model_config.use_fused_kernels
             apply_monkey_patch(
-                model=module,
+                model=patch_target,
                 use_remove_padding=self.use_remove_padding,
                 ulysses_sp_size=self.ulysses_sequence_parallel_size,
                 use_fused_kernels=use_fused_kernels,
                 fused_kernels_backend=fused_kernels_backend,
             )
+
+            if self.model_config.model_type == "actor_critic":
+                shared_value_cfg = getattr(self.model_config, "shared_value", None)
+                value_grad_scale = getattr(shared_value_cfg, "value_grad_scale", 1.0)
+                value_head_init_std = getattr(shared_value_cfg, "value_head_init_std", 0.0)
+                module = CausalLMWithValueHead(
+                    base,
+                    value_grad_scale=value_grad_scale,
+                    value_head_init_std=value_head_init_std,
+                )
 
             # some parameters may not in torch_dtype
             module.to(torch_dtype)
@@ -1349,3 +1394,87 @@ class FSDPEngineWithValueHead(FSDPEngineWithLMHead):
                 raise NotImplementedError(f"pad_mode {pad_mode} not implemented")
 
         return {"values": values}
+
+
+@EngineRegistry.register(model_type="actor_critic", backend=["fsdp", "fsdp2"], device=["cuda", "npu"])
+class FSDPEngineActorCritic(FSDPEngineWithLMHead):
+    """Shared-backbone actor-critic engine.
+
+    The wrapped module's forward returns ``(lm_output, values_raw)``:
+    * ``lm_output`` matches what a plain ``AutoModelForCausalLM`` would return —
+      either ``CausalLMOutputWithPast`` (non-fused) or ``CausalLMOutputForPPO``
+      (fused). The parent ``FSDPEngineWithLMHead.prepare_model_outputs`` already
+      branches on both shapes, so we delegate log_probs / entropy / distillation
+      processing to it.
+    * ``values_raw`` has the same shape contract as the value-head output of
+      ``FSDPEngineWithValueHead`` (i.e. ``(1, total_nnz)`` under remove-padding,
+      ``(bsz, seqlen)`` otherwise) — we reuse that path to unpad / jagged-pack.
+    """
+
+    def prepare_model_outputs(self, output, output_args, micro_batch: TensorDict, logits_processor_func):
+        if not isinstance(output, tuple) or len(output) != 2:
+            raise RuntimeError(
+                "FSDPEngineActorCritic expected the wrapped module to return "
+                "(lm_output, values_raw); got "
+                f"{type(output).__name__}"
+            )
+        lm_output, values_raw = output
+
+        # 1) Reuse the LM-head path on the lm_output (handles fused / non-fused,
+        #    remove-padding, ulysses-SP gather, entropy, distillation etc.).
+        model_output = super().prepare_model_outputs(
+            output=lm_output,
+            output_args=output_args,
+            micro_batch=micro_batch,
+            logits_processor_func=logits_processor_func,
+        )
+
+        # 2) Unpad / jagged-pack values, matching FSDPEngineWithValueHead.
+        values = unpack_actor_critic_values(
+            values_raw=values_raw,
+            micro_batch=micro_batch,
+            output_args=output_args,
+            use_ulysses_sp=self.use_ulysses_sp,
+        )
+        model_output["values"] = values
+        return model_output
+
+
+def unpack_actor_critic_values(
+    *,
+    values_raw: torch.Tensor,
+    micro_batch: TensorDict,
+    output_args: dict,
+    use_ulysses_sp: bool,
+) -> torch.Tensor:
+    """Convert the wrapper's raw values tensor into a jagged nested tensor
+    aligned with ``micro_batch['input_ids'].offsets()``.
+
+    Mirrors ``FSDPEngineWithValueHead.prepare_model_outputs`` but accepts the
+    raw values tensor directly (so it can be tested in isolation without
+    standing up an FSDP / Ulysses-SP runtime).
+    """
+    use_remove_padding = tu.get_non_tensor_data(data=micro_batch, key="use_remove_padding", default=True)
+    pad_mode = tu.get_non_tensor_data(data=micro_batch, key="pad_mode", default=DatasetPadMode.NO_PADDING)
+    input_ids = micro_batch["input_ids"]
+
+    if use_remove_padding:
+        # values_raw: (1, total_nnz) — wrapper squeezed the trailing 1.
+        values_rmpad = values_raw.squeeze(0)
+        if use_ulysses_sp:
+            pad_size = output_args["pad_size"]
+            values_rmpad = gather_outputs_and_unpad(values_rmpad, gather_dim=0, unpad_dim=0, padding_size=pad_size)
+        if pad_mode == DatasetPadMode.NO_PADDING:
+            cu_seqlens = input_ids.offsets()
+            return torch.nested.nested_tensor_from_jagged(values_rmpad, cu_seqlens)
+        raise NotImplementedError(f"pad_mode {pad_mode} not implemented")
+
+    # values_raw: (bsz, seqlen) — wrapper squeezed the trailing 1.
+    if pad_mode == DatasetPadMode.NO_PADDING:
+        cu_seqlens = input_ids.offsets()
+        seq_lengths = cu_seqlens.diff()
+        starts = torch.zeros_like(seq_lengths, dtype=torch.int64)
+        values_nested = torch.nested.narrow(values_raw, 1, starts, seq_lengths, layout=torch.jagged)
+        values_rmpad = torch.cat([t for t in values_nested.unbind()])
+        return torch.nested.nested_tensor_from_jagged(values_rmpad, cu_seqlens)
+    raise NotImplementedError(f"pad_mode {pad_mode} not implemented")
