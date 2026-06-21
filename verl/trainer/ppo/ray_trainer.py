@@ -346,6 +346,21 @@ class RayPPOTrainer:
         self.use_rm = need_reward_model(self.config)
 
         self.use_critic = need_critic(self.config)
+        # Shared-backbone actor-critic owns both heads on the actor side, so
+        # the separate critic worker is *suppressed*. We keep the flag name
+        # ``use_critic`` for back-compat with downstream code paths (metrics,
+        # save/load) but track the shared mode independently.
+        self.shared_actor_critic = bool(
+            self.config.actor_rollout_ref.actor.get("shared_value", {}).get("enable", False)
+        )
+        if self.shared_actor_critic:
+            self.use_critic = False
+            if self.config.trainer.get("critic_warmup", 0):
+                raise ValueError(
+                    "trainer.critic_warmup is incompatible with shared_value (actor-critic shared backbone). "
+                    "The critic-warmup window is provided by actor.shared_value.value_only_steps; set "
+                    "trainer.critic_warmup=0."
+                )
         self.ray_worker_group_cls = ray_worker_group_cls
         self.device_name = device_name if device_name else self.config.trainer.device
         self.validation_generations_logger = ValidationGenerationsLogger(
@@ -1229,6 +1244,22 @@ class RayPPOTrainer:
         values = DataProto.from_tensordict(values)
         return values
 
+    def _compute_values_from_actor(self, batch: DataProto) -> DataProto:
+        """Shared-backbone actor-critic: pull values from the actor's wrapper.
+
+        Distinct from compute_log_prob — those two forwards are not merged in
+        the first version; an opt-in merger is planned post-M5.
+        """
+        batch_td = batch.to_tensordict()
+        batch_td = left_right_2_no_padding(batch_td)
+        tu.assign_non_tensor(batch_td, compute_loss=False, calculate_entropy=False)
+        output = self.actor_rollout_wg.compute_values(batch_td)
+        output = output.get() if hasattr(output, "get") else output
+        values = tu.get(output, "values")
+        values = no_padding_2_padding(values, batch_td)
+        values = tu.get_tensordict({"values": values.float()})
+        return DataProto.from_tensordict(values)
+
     def _compute_ref_log_prob(self, batch: DataProto) -> DataProto:
         # step 1: convert dataproto to tensordict.
         batch_td = batch.to_tensordict()
@@ -1323,6 +1354,11 @@ class RayPPOTrainer:
             dataloader_kwargs={"shuffle": shuffle},
             compute_loss=True,
         )
+        # Shared-backbone actor-critic: the loss and the per-batch lambda
+        # schedule both key off global_step, so the worker can pick it up
+        # from the mini-batch tensordict.
+        if self.shared_actor_critic:
+            tu.assign_non_tensor(batch_td, global_step=self.global_steps)
         actor_output = self.actor_rollout_wg.update_actor(batch_td)
         actor_output = tu.get(actor_output, "metrics")
         actor_output = rename_dict(actor_output, "actor/")
@@ -1583,6 +1619,10 @@ class RayPPOTrainer:
                     if self.use_critic:
                         with marked_timer("values", timing_raw, color="cyan"):
                             values = self._compute_values(batch)
+                            batch = batch.union(values)
+                    elif self.shared_actor_critic:
+                        with marked_timer("values", timing_raw, color="cyan"):
+                            values = self._compute_values_from_actor(batch)
                             batch = batch.union(values)
 
                     with marked_timer("adv", timing_raw, color="brown"):

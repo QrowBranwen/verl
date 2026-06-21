@@ -52,7 +52,7 @@ from verl.workers.config import (
     TrainingWorkerConfig,
 )
 from verl.workers.rollout.base import BaseRollout, get_rollout_class
-from verl.workers.utils.losses import ppo_loss
+from verl.workers.utils.losses import ppo_actor_critic_loss, ppo_loss
 
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
@@ -559,6 +559,21 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                 omega_conf_to_dataclass(self.distillation_config) if self.distillation_enabled else None
             )
 
+            # Shared-backbone actor-critic: switch the actor build to the
+            # wrapper engine and mirror shared_value onto the model config so
+            # _build_module / set_value_grad_scale can read the same numbers.
+            # The trainer is the single source of truth for shared_value; here
+            # we just propagate it onto the model_config (build-time) and pin
+            # model_type to "actor_critic" so the engine registry resolves to
+            # FSDPEngineActorCritic.
+            if getattr(actor_config.shared_value, "enable", False):
+                if self.distillation_enabled:
+                    raise NotImplementedError(
+                        "shared_value (actor-critic shared backbone) is not yet compatible with distillation."
+                    )
+                actor_config.model_config.model_type = "actor_critic"
+                actor_config.model_config.shared_value = actor_config.shared_value
+
             actor_training_config = TrainingWorkerConfig(
                 model_type=actor_config.model_config.get("model_type", "language_model"),
                 model_config=actor_config.model_config,
@@ -593,6 +608,8 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                 self.loss_fn = partial(
                     distillation_ppo_loss, config=actor_config, distillation_config=distillation_config
                 )
+            elif getattr(actor_config.shared_value, "enable", False):
+                self.loss_fn = partial(ppo_actor_critic_loss, config=actor_config)
             else:
                 self.loss_fn = partial(ppo_loss, config=actor_config)
             self.actor = TrainingWorker(config=actor_training_config)
@@ -657,6 +674,22 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
     def compute_log_prob(self, data: TensorDict) -> TensorDict:
         output = self.actor.infer_batch(data)
 
+        return output.cpu() if output is not None else None
+
+    @register(dispatch_mode=make_nd_compute_dataproto_dispatch_fn(mesh_name="actor"))
+    @DistProfiler.annotate(color="cyan", role="actor_compute_values")
+    @_with_routing_replay_flag(enabled=True)
+    def compute_values(self, data: TensorDict) -> TensorDict:
+        """Shared-backbone actor-critic only: run an inference forward and
+        return the per-token values produced by the wrapper's value head.
+
+        Reuses ``actor.infer_batch``; the engine's prepare_model_outputs path
+        already attaches a ``values`` field when the model is actor_critic.
+        Distinct RPC (not merged into compute_log_prob) for the first version —
+        merging the two forwards is deferred to a follow-up after M5 confirms
+        convergence.
+        """
+        output = self.actor.infer_batch(data)
         return output.cpu() if output is not None else None
 
     @register(dispatch_mode=make_nd_compute_dataproto_dispatch_fn(mesh_name="actor"))
