@@ -892,7 +892,20 @@ class FSDPEngine(BaseEngine):
         else:
             params = self.module.state_dict()
 
-        params = convert_weight_keys(params, getattr(self.module, "_fsdp_wrapped_module", self.module))
+        # Shared-backbone actor-critic: the wrapper exposes parameters as
+        # ``base.<HF-key>`` plus a trailing ``value_head.weight``. Rollout
+        # engines (vLLM / sglang) expect the original CausalLM key set, so
+        # strip the ``base.`` prefix and drop the value head before key
+        # conversion. ``convert_weight_keys`` reads the underlying base
+        # model's ``_checkpoint_conversion_mapping``, so feed it ``base``.
+        wrapped = getattr(self.module, "_fsdp_wrapped_module", self.module)
+        if self.model_config.model_type == "actor_critic":
+            params = _strip_actor_critic_wrapper_keys(params)
+            conversion_target = getattr(wrapped, "base", wrapped)
+        else:
+            conversion_target = wrapped
+
+        params = convert_weight_keys(params, conversion_target)
 
         log_gpu_memory_usage("Before offload_fsdp_model_to_cpu", logger=logger)
         if self._is_offload_param:
@@ -1416,6 +1429,31 @@ class FSDPEngineWithValueHead(FSDPEngineWithLMHead):
                 raise NotImplementedError(f"pad_mode {pad_mode} not implemented")
 
         return {"values": values}
+
+
+_ACTOR_CRITIC_VALUE_HEAD_PREFIX = "value_head"
+_ACTOR_CRITIC_BASE_PREFIX = "base."
+
+
+def _strip_actor_critic_wrapper_keys(state_dict: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    """Map a ``CausalLMWithValueHead`` state_dict back to the original HF
+    ``CausalLM`` key set so rollout engines (vLLM / sglang) can load it.
+
+    - Drops every entry whose key contains ``"value_head"``.
+    - Strips the leading ``"base."`` from every remaining key.
+
+    The function is pure (no side effects) and operates on whatever object the
+    state_dict's values are — including ``DTensor`` shards — since it never
+    looks at the tensor contents.
+    """
+    converted: dict[str, torch.Tensor] = {}
+    for name, value in state_dict.items():
+        if _ACTOR_CRITIC_VALUE_HEAD_PREFIX in name:
+            continue
+        if name.startswith(_ACTOR_CRITIC_BASE_PREFIX):
+            name = name[len(_ACTOR_CRITIC_BASE_PREFIX) :]
+        converted[name] = value
+    return converted
 
 
 @EngineRegistry.register(model_type="actor_critic", backend=["fsdp", "fsdp2"], device=["cuda", "npu"])

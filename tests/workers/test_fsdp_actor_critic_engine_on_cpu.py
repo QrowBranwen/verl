@@ -182,3 +182,77 @@ def test_engine_set_value_grad_scale_unwraps_fsdp_layer():
     engine2.module = holder
     engine2.set_value_grad_scale(0.7)
     assert wrapper.get_value_grad_scale() == 0.7
+
+
+def test_strip_actor_critic_wrapper_keys_drops_value_head_and_strips_prefix():
+    """The function must:
+    - drop every entry whose key contains 'value_head'
+    - strip the leading 'base.' from every remaining key
+    - leave tensor values alone (no copy / cast)"""
+    from verl.workers.engine.fsdp.transformer_impl import _strip_actor_critic_wrapper_keys
+
+    t_a = torch.tensor([1.0])
+    t_b = torch.tensor([2.0])
+    t_vh = torch.tensor([3.0])
+    state_dict = {
+        "base.model.embed.weight": t_a,
+        "base.lm_head.weight": t_b,
+        "value_head.weight": t_vh,
+    }
+    out = _strip_actor_critic_wrapper_keys(state_dict)
+    assert set(out.keys()) == {"model.embed.weight", "lm_head.weight"}
+    # values are passed through by identity, not copied
+    assert out["model.embed.weight"] is t_a
+    assert out["lm_head.weight"] is t_b
+
+
+def test_strip_actor_critic_wrapper_keys_no_op_on_plain_keys():
+    """If the state_dict is already in plain HF form (no 'base.' prefix and no
+    value_head), the function is a pure pass-through."""
+    from verl.workers.engine.fsdp.transformer_impl import _strip_actor_critic_wrapper_keys
+
+    sd = {"model.layers.0.q.weight": torch.zeros(2)}
+    out = _strip_actor_critic_wrapper_keys(sd)
+    assert out is not sd  # always returns a new dict
+    assert list(out.keys()) == list(sd.keys())
+    assert out["model.layers.0.q.weight"] is sd["model.layers.0.q.weight"]
+
+
+def test_strip_actor_critic_wrapper_keys_skips_nested_value_head():
+    """A 'value_head' substring anywhere in the key should be filtered out, not
+    just at the top level."""
+    from verl.workers.engine.fsdp.transformer_impl import _strip_actor_critic_wrapper_keys
+
+    sd = {
+        "base.model.layers.0.q.weight": torch.zeros(1),
+        "base.value_head.weight": torch.zeros(1),  # under base.
+    }
+    out = _strip_actor_critic_wrapper_keys(sd)
+    assert set(out.keys()) == {"model.layers.0.q.weight"}
+
+
+def test_strip_keys_matches_original_hf_key_set_for_qwen2():
+    """End-to-end: build a wrapper and confirm the stripped state_dict has
+    exactly the same key set as the underlying AutoModelForCausalLM. This
+    is the invariant rollout (vLLM / sglang) relies on at load time."""
+    from transformers import AutoModelForCausalLM, Qwen2Config
+
+    from verl.models.shared_actor_critic import CausalLMWithValueHead
+    from verl.workers.engine.fsdp.transformer_impl import _strip_actor_critic_wrapper_keys
+
+    cfg = Qwen2Config(
+        vocab_size=128,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        max_position_embeddings=64,
+        tie_word_embeddings=False,
+    )
+    torch.manual_seed(0)
+    base = AutoModelForCausalLM.from_config(cfg)
+    wrapper = CausalLMWithValueHead(base)
+
+    stripped = _strip_actor_critic_wrapper_keys(wrapper.state_dict())
+    assert set(stripped.keys()) == set(base.state_dict().keys())

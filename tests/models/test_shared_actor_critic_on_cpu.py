@@ -147,6 +147,58 @@ def test_value_head_zero_init_yields_zero_initial_values():
     assert values.abs().max().item() == 0.0
 
 
+def test_state_dict_roundtrip_preserves_value_head():
+    """Save the wrapper's state_dict, load it into a fresh wrapper, and confirm
+    both backbone and value_head weights survive. This is the checkpoint
+    invariant for resume-from-FSDP-checkpoint."""
+    torch.manual_seed(0)
+    base_a = _build_tiny_qwen2()
+    model_a = CausalLMWithValueHead(base_a, value_head_init_std=0.05)
+    # mutate value_head so it's not all-zeros
+    with torch.no_grad():
+        model_a.value_head.weight.add_(1.0)
+    sd = model_a.state_dict()
+
+    torch.manual_seed(1)  # different seed → params differ before load
+    base_b = _build_tiny_qwen2()
+    model_b = CausalLMWithValueHead(base_b, value_head_init_std=0.0)
+    p_a = next(iter(model_a.value_head.parameters())).clone()
+    p_b = next(iter(model_b.value_head.parameters())).clone()
+    assert not torch.allclose(p_a, p_b)
+    missing, unexpected = model_b.load_state_dict(sd, strict=True)
+    assert missing == [] and unexpected == []
+    torch.testing.assert_close(model_b.value_head.weight, model_a.value_head.weight)
+    bbk_a = next(get_backbone(model_a.base).parameters())
+    bbk_b = next(get_backbone(model_b.base).parameters())
+    torch.testing.assert_close(bbk_a, bbk_b)
+
+
+def test_loading_hf_base_keys_into_wrapper_uses_zero_init_value_head():
+    """Resume-from-HF-base scenario: when the only checkpoint available is
+    the plain CausalLM (no value_head), loading with strict=False should
+    populate the backbone and leave value_head at its (zero-init) prior."""
+    torch.manual_seed(0)
+    base_for_ckpt = _build_tiny_qwen2()
+    hf_sd = base_for_ckpt.state_dict()  # original HF keys: no 'base.' prefix, no value_head
+
+    torch.manual_seed(1)  # different seed for the wrapper's backbone
+    base_for_load = _build_tiny_qwen2()
+    model = CausalLMWithValueHead(base_for_load, value_head_init_std=0.0)
+
+    # The wrapper's keys are ``base.<HF-key>``; the HF checkpoint is missing
+    # ``value_head.weight``. Caller is expected to remap the prefix and use
+    # strict=False — emulate that here.
+    remapped = {f"base.{k}": v for k, v in hf_sd.items()}
+    missing, unexpected = model.load_state_dict(remapped, strict=False)
+    assert "value_head.weight" in missing
+    assert unexpected == []
+    assert model.value_head.weight.abs().max().item() == 0.0
+    torch.testing.assert_close(
+        next(get_backbone(model.base).parameters()),
+        next(base_for_ckpt.model.parameters()),
+    )
+
+
 def test_forward_under_fused_kernel_patch_returns_log_probs_and_values():
     """When the base CausalLM's class-level forward is the fused-kernel forward
     (which returns CausalLMOutputForPPO with log_probs/entropy and no logits),

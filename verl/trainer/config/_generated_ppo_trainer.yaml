@@ -148,6 +148,17 @@ actor_rollout_ref:
       - re:.*mlp.gate$
       activation_observer: static_minmax
       quantization_config_path: null
+    shared_value:
+      _target_: verl.trainer.ppo.shared_value_schedule.SharedValueConfig
+      enable: false
+      vf_coef: 0.1
+      cliprange_value: 0.5
+      value_grad_scale: 1.0
+      value_only_steps: 0
+      value_warmup_steps: 0
+      value_head_lr: null
+      value_head_init_std: 0.0
+      loss_agg_mode: null
     grad_clip: 1.0
     ulysses_sequence_parallel_size: 1
     entropy_from_logits_with_chunking: false

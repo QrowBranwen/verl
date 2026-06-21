@@ -311,3 +311,40 @@ qat:
   # Path to vLLM quantization config JSON file
   quantization_config_path: null
 
+# Shared-backbone actor-critic configuration
+# When enable=True, the actor builds a CausalLMWithValueHead wrapper that
+# carries both lm_head and value_head on a single backbone; the separate
+# critic worker is suppressed. Inert when enable=False (default).
+shared_value:
+
+  # Target dataclass for this configuration
+  _target_: verl.trainer.ppo.shared_value_schedule.SharedValueConfig
+
+  # Whether to switch the actor to the shared-backbone actor-critic mode
+  enable: false
+
+  # Target value-loss coefficient (vf_coef_target). Recommended 0.05-0.2 for shared training
+  vf_coef: 0.1
+
+  # PPO value clipping range (forwarded to value_loss)
+  cliprange_value: 0.5
+
+  # Target lambda: value-head -> backbone gradient scale after warmup ramp.
+  # 1.0 = full scheme B (joint), 0.0 = scheme A (soft detach; value_head still learns).
+  value_grad_scale: 1.0
+
+  # Number of value-only warmup steps (phase 0): actor frozen, only value_head learns
+  value_only_steps: 0
+
+  # Number of ramp steps (phase 1): vf_coef and lambda climb linearly to their targets
+  value_warmup_steps: 0
+
+  # Separate learning rate for the value-head param group. null follows backbone lr.
+  value_head_lr: null
+
+  # Stddev for value-head weight init. 0.0 = zero-init (initial values ~= 0)
+  value_head_init_std: 0.0
+
+  # Override the actor loss_agg_mode for value_loss. null inherits from actor.loss_agg_mode.
+  loss_agg_mode: null
+
