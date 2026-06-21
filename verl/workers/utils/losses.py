@@ -17,6 +17,7 @@ import torch
 from tensordict import TensorDict
 
 from verl.trainer.ppo.core_algos import agg_loss, compute_value_loss, get_policy_loss_fn, kl_penalty
+from verl.trainer.ppo.shared_value_schedule import SharedValueConfig, phase_coeffs
 from verl.utils import tensordict_utils as tu
 from verl.utils.dataset.dataset_utils import DatasetPadMode
 from verl.utils.metric import AggregationType, Metric
@@ -184,3 +185,58 @@ def value_loss(config: CriticConfig, model_output, data: TensorDict, dp_group=No
     )
 
     return vf_loss, metrics
+
+
+class _ValueLossView:
+    """Lightweight view that exposes the CriticConfig surface ``value_loss`` reads.
+
+    Avoids constructing a full ``CriticConfig`` (and its mutable_fields plumbing)
+    just to call ``value_loss`` from the shared-actor-critic path.
+    """
+
+    __slots__ = ("cliprange_value", "loss_agg_mode")
+
+    def __init__(self, cliprange_value: float, loss_agg_mode: str):
+        self.cliprange_value = cliprange_value
+        self.loss_agg_mode = loss_agg_mode
+
+
+def ppo_actor_critic_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None):
+    """Combined PPO actor + value loss for the shared-backbone training mode.
+
+    Reuses ``ppo_loss`` and ``value_loss`` verbatim and scales each by the
+    phase-dependent coefficient. ``lambda`` (value-head -> backbone grad scale)
+    is **not** applied here — it must be set on the wrapper module before the
+    forward pass (it's part of the autograd graph). The worker is responsible
+    for calling ``module.set_value_grad_scale(...)`` ahead of each forward.
+
+    The combined loss is::
+
+        L = pg_coef * pg_loss(+entropy+kl)  +  vf_coef * value_loss
+    """
+    shared_cfg: SharedValueConfig = config.shared_value
+    if not shared_cfg.enable:
+        raise RuntimeError(
+            "ppo_actor_critic_loss called but shared_value.enable=False; this loss is only valid "
+            "in the shared-backbone actor-critic training mode."
+        )
+
+    global_step = tu.get_non_tensor_data(data, "global_step", default=0)
+    coeffs = phase_coeffs(int(global_step), shared_cfg)
+
+    pg_total, pg_metrics = ppo_loss(config, model_output, data, dp_group=dp_group)
+
+    vf_view = _ValueLossView(
+        cliprange_value=shared_cfg.cliprange_value,
+        loss_agg_mode=shared_cfg.loss_agg_mode or config.loss_agg_mode,
+    )
+    vf_total, vf_metrics = value_loss(vf_view, model_output, data, dp_group=dp_group)
+
+    loss = coeffs.pg_coef * pg_total + coeffs.vf_coef * vf_total
+
+    metrics = {**pg_metrics, **vf_metrics}
+    metrics["ac/pg_coef"] = coeffs.pg_coef
+    metrics["ac/vf_coef"] = coeffs.vf_coef
+    metrics["ac/lambda"] = coeffs.lam
+    metrics["ac/phase"] = coeffs.phase
+    return loss, metrics

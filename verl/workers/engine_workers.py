@@ -343,6 +343,19 @@ class TrainingWorker(Worker, DistProfilerExtension):
             if key not in data.keys():
                 tu.assign_non_tensor(data, **{key: val})
 
+        # Shared-backbone actor-critic: set lambda (value-head -> backbone grad
+        # scale) on the wrapper before forward, since it's part of the autograd
+        # graph and cannot be applied inside the loss. The trainer is expected
+        # to inject ``global_step`` into ``data`` for this branch.
+        if getattr(self.model_config, "model_type", None) == "actor_critic":
+            from verl.trainer.ppo.shared_value_schedule import phase_coeffs
+
+            shared_cfg = getattr(self.model_config, "shared_value", None)
+            if shared_cfg is not None and getattr(shared_cfg, "enable", False):
+                global_step = tu.get_non_tensor_data(data, key="global_step", default=0)
+                coeffs = phase_coeffs(int(global_step), shared_cfg)
+                self.engine.set_value_grad_scale(coeffs.lam)
+
         with (
             self.engine.train_mode(disable_auto_offload=disable_auto_offload),
             Timer(name="train_batch", logger=None) as timer,

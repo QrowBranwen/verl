@@ -144,3 +144,41 @@ def test_engine_rejects_non_tuple_output():
         assert "expected the wrapped module to return" in str(e)
     else:
         raise AssertionError("expected RuntimeError for non-tuple output")
+
+
+def test_engine_set_value_grad_scale_unwraps_fsdp_layer():
+    """set_value_grad_scale must reach the CausalLMWithValueHead even when
+    self.module is an FSDP-style wrapper that holds the real model at .module."""
+    from verl.models.shared_actor_critic import CausalLMWithValueHead
+
+    class _DummyBase(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = torch.nn.Module()
+            self.lm_head = torch.nn.Linear(4, 8)
+
+            class _Cfg:
+                hidden_size = 4
+
+            self.config = _Cfg()
+
+    base = _DummyBase()
+    wrapper = CausalLMWithValueHead(base, value_grad_scale=1.0)
+
+    # Case 1: self.module is the wrapper directly (FSDP2 / no-FSDP).
+    engine = FSDPEngineActorCritic.__new__(FSDPEngineActorCritic)
+    engine.module = wrapper
+    engine.set_value_grad_scale(0.25)
+    assert wrapper.get_value_grad_scale() == 0.25
+
+    # Case 2: self.module is an FSDP1-style holder whose .module is the wrapper.
+    class _FSDPHolder(torch.nn.Module):
+        def __init__(self, inner):
+            super().__init__()
+            self.module = inner
+
+    holder = _FSDPHolder(wrapper)
+    engine2 = FSDPEngineActorCritic.__new__(FSDPEngineActorCritic)
+    engine2.module = holder
+    engine2.set_value_grad_scale(0.7)
+    assert wrapper.get_value_grad_scale() == 0.7

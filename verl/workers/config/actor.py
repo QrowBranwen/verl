@@ -19,6 +19,7 @@ from omegaconf import MISSING
 
 from verl.base_config import BaseConfig
 from verl.trainer.config import CheckpointConfig, RolloutCorrectionConfig
+from verl.trainer.ppo.shared_value_schedule import SharedValueConfig
 from verl.utils.profiler.config import ProfilerConfig
 from verl.utils.qat import QATConfig
 
@@ -43,6 +44,7 @@ __all__ = [
     "QATConfig",
     "TorchTitanActorConfig",
     "MindSpeedActorConfig",
+    "SharedValueConfig",
 ]
 
 
@@ -192,6 +194,10 @@ class ActorConfig(BaseConfig):
     # global_batch_size: global batch size
     global_batch_info: dict = field(default_factory=dict)
     qat: QATConfig = field(default_factory=QATConfig)
+
+    # Shared-backbone actor-critic schedule and head config. Inert when
+    # shared_value.enable is False (the default).
+    shared_value: SharedValueConfig = field(default_factory=SharedValueConfig)
 
     def __post_init__(self):
         """Validate actor configuration parameters."""

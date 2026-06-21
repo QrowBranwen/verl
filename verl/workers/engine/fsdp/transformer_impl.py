@@ -496,6 +496,28 @@ class FSDPEngine(BaseEngine):
     def _build_optimizer(self, module):
         from verl.workers.config.optimizer import build_optimizer
 
+        if self.model_config.model_type == "actor_critic":
+            shared_value_cfg = getattr(self.model_config, "shared_value", None)
+            value_head_lr = getattr(shared_value_cfg, "value_head_lr", None) if shared_value_cfg else None
+            if value_head_lr is not None:
+                # Separate param groups so value_head and backbone can use
+                # different learning rates. AdamW (and the optimizers verl
+                # supports) accept ``list[dict]`` as params; per-group ``lr``
+                # overrides the optimizer-wide default.
+                backbone_params, value_params = [], []
+                for name, param in module.named_parameters():
+                    if not param.requires_grad:
+                        continue
+                    if "value_head" in name:
+                        value_params.append(param)
+                    else:
+                        backbone_params.append(param)
+                param_groups = [
+                    {"params": backbone_params},
+                    {"params": value_params, "lr": value_head_lr},
+                ]
+                return build_optimizer(param_groups, self.optimizer_config)
+
         optimizer = build_optimizer(module.parameters(), self.optimizer_config)
 
         return optimizer
@@ -1410,6 +1432,22 @@ class FSDPEngineActorCritic(FSDPEngineWithLMHead):
       ``FSDPEngineWithValueHead`` (i.e. ``(1, total_nnz)`` under remove-padding,
       ``(bsz, seqlen)`` otherwise) — we reuse that path to unpad / jagged-pack.
     """
+
+    def set_value_grad_scale(self, lam: float) -> None:
+        """Forward ``lambda`` (value-head -> backbone grad scale) onto the
+        underlying ``CausalLMWithValueHead``. ``self.module`` may be either the
+        raw wrapper (no FSDP, e.g. in unit tests) or FSDP-wrapped — for FSDP1
+        the wrapper sits at ``self.module.module``; for FSDP2 the wrapper is
+        ``self.module`` itself.
+        """
+        target = self.module
+        if hasattr(target, "module") and not hasattr(target, "set_value_grad_scale"):
+            target = target.module
+        if not hasattr(target, "set_value_grad_scale"):
+            raise AttributeError(
+                "FSDPEngineActorCritic.set_value_grad_scale: could not find CausalLMWithValueHead under self.module"
+            )
+        target.set_value_grad_scale(lam)
 
     def prepare_model_outputs(self, output, output_args, micro_batch: TensorDict, logits_processor_func):
         if not isinstance(output, tuple) or len(output) != 2:

@@ -145,6 +145,13 @@ class HFModelConfig(BaseConfig):
 
     mtp: MtpConfig = field(default_factory=MtpConfig)
 
+    # Construction-time view onto the shared actor-critic config. Only
+    # ``value_grad_scale`` (initial lambda) and ``value_head_init_std`` are
+    # read by ``_build_module`` when ``model_type == "actor_critic"``. The
+    # trainer is responsible for keeping this mirror in sync with
+    # ``actor.shared_value`` so the same numbers drive build + run.
+    shared_value: Any = None
+
     def __post_init__(self):
         import_external_libs(self.external_lib)
 
