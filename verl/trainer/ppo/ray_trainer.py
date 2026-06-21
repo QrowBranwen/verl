@@ -1244,23 +1244,6 @@ class RayPPOTrainer:
         values = DataProto.from_tensordict(values)
         return values
 
-    def _compute_values_from_actor(self, batch: DataProto) -> DataProto:
-        """Shared-backbone actor-critic: pull values from the actor's wrapper.
-
-        Distinct from compute_log_prob — those two forwards are not merged in
-        the first version; an opt-in merger is planned post-M5.
-        """
-        batch_td = batch.to_tensordict()
-        batch_td = left_right_2_no_padding(batch_td)
-        tu.assign_non_tensor(batch_td, compute_loss=False, calculate_entropy=False)
-        # compute_values is registered without blocking=False, so it returns
-        # the materialized output directly (mirror of compute_log_prob).
-        output = self.actor_rollout_wg.compute_values(batch_td)
-        values = tu.get(output, "values")
-        values = no_padding_2_padding(values, batch_td)
-        values = tu.get_tensordict({"values": values.float()})
-        return DataProto.from_tensordict(values)
-
     def _compute_ref_log_prob(self, batch: DataProto) -> DataProto:
         # step 1: convert dataproto to tensordict.
         batch_td = batch.to_tensordict()
@@ -1305,6 +1288,11 @@ class RayPPOTrainer:
         log_probs = tu.get(output, "log_probs")
         routed_experts = tu.get(output, "routed_experts")
         sum_pi_squared = tu.get(output, "sum_pi_squared") if calculate_sum_pi_squared else None
+        # Shared-backbone actor-critic: the same actor forward already produced
+        # the value-head output; pull it from the same RPC instead of running
+        # a second forward. The wrapper engine's prepare_model_outputs attaches
+        # ``values`` whenever model_type=="actor_critic".
+        shared_values = tu.get(output, "values") if self.shared_actor_critic else None
 
         old_log_prob_mfu = tu.get(output, "metrics")["mfu"]
         # step 4. No padding to padding
@@ -1312,12 +1300,16 @@ class RayPPOTrainer:
         log_probs = no_padding_2_padding(log_probs, batch_td)
         if sum_pi_squared is not None:
             sum_pi_squared = no_padding_2_padding(sum_pi_squared, batch_td)
+        if shared_values is not None:
+            shared_values = no_padding_2_padding(shared_values, batch_td)
         # step 5: rebuild a tensordict and convert to dataproto
         result = {"old_log_probs": log_probs.float(), "entropys": entropy.float()}
         if routed_experts is not None:
             result["routed_experts"] = routed_experts
         if sum_pi_squared is not None:
             result["sum_pi_squared"] = sum_pi_squared.float()
+        if shared_values is not None:
+            result["values"] = shared_values.float()
         old_log_prob = tu.get_tensordict(result)
         old_log_prob = DataProto.from_tensordict(old_log_prob)
         return old_log_prob, old_log_prob_mfu
@@ -1621,10 +1613,9 @@ class RayPPOTrainer:
                         with marked_timer("values", timing_raw, color="cyan"):
                             values = self._compute_values(batch)
                             batch = batch.union(values)
-                    elif self.shared_actor_critic:
-                        with marked_timer("values", timing_raw, color="cyan"):
-                            values = self._compute_values_from_actor(batch)
-                            batch = batch.union(values)
+                    # Shared-backbone actor-critic: values are produced by the
+                    # same actor forward as old_log_prob (above) and are
+                    # already in the batch — no separate stage needed.
 
                     with marked_timer("adv", timing_raw, color="brown"):
                         # we combine with rule-based rm

@@ -677,22 +677,6 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         return output.cpu() if output is not None else None
 
     @register(dispatch_mode=make_nd_compute_dataproto_dispatch_fn(mesh_name="actor"))
-    @DistProfiler.annotate(color="cyan", role="actor_compute_values")
-    @_with_routing_replay_flag(enabled=True)
-    def compute_values(self, data: TensorDict) -> TensorDict:
-        """Shared-backbone actor-critic only: run an inference forward and
-        return the per-token values produced by the wrapper's value head.
-
-        Reuses ``actor.infer_batch``; the engine's prepare_model_outputs path
-        already attaches a ``values`` field when the model is actor_critic.
-        Distinct RPC (not merged into compute_log_prob) for the first version —
-        merging the two forwards is deferred to a follow-up after M5 confirms
-        convergence.
-        """
-        output = self.actor.infer_batch(data)
-        return output.cpu() if output is not None else None
-
-    @register(dispatch_mode=make_nd_compute_dataproto_dispatch_fn(mesh_name="actor"))
     @DistProfiler.annotate(color="red", role="actor_update")
     @_with_routing_replay_flag(enabled=True)
     def update_actor(self, data: TensorDict) -> TensorDict:

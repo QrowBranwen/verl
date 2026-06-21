@@ -123,10 +123,16 @@ def test_shared_value_with_critic_warmup_zero_is_fine():
     assert trainer.use_critic is False
 
 
-def test_actor_worker_exposes_compute_values():
+def test_actor_worker_compute_log_prob_carries_values_in_shared_mode():
+    """In shared mode, values come out of the same actor forward as log_probs —
+    so the trainer only needs ``compute_log_prob``. The standalone
+    ``compute_values`` RPC was removed; that consolidation is what this test
+    pins."""
     from verl.workers.engine_workers import ActorRolloutRefWorker
 
-    assert hasattr(ActorRolloutRefWorker, "compute_values"), (
-        "ActorRolloutRefWorker.compute_values must exist so the trainer can pull values "
-        "from the actor in the shared-backbone mode."
+    assert hasattr(ActorRolloutRefWorker, "compute_log_prob")
+    assert not hasattr(ActorRolloutRefWorker, "compute_values"), (
+        "ActorRolloutRefWorker.compute_values was intentionally removed when the "
+        "compute_values + compute_log_prob forwards were merged. If you brought it "
+        "back, update _compute_old_log_prob too."
     )
