@@ -646,15 +646,15 @@ def load_valuehead_model(local_path, torch_dtype, model_config, trust_remote_cod
             trust_remote_code=trust_remote_code,
         )
         return model
-    except BaseException as e:
-        if not is_trl_available():
-            raise RuntimeError(
-                f"model({local_path}) is not a value head model, please install trl to make it valid"
-            ) from e
-
-    assert is_trl_available()
-
-    from trl import AutoModelForCausalLMWithValueHead
+    except BaseException:
+        # AutoModelForTokenClassification has no mapping for this arch (e.g. Qwen3.5,
+        # multi-modal models that don't ship a token-classification head). Fall back
+        # to wrapping the CausalLM with a thin value head. Prefer trl's
+        # AutoModelForCausalLMWithValueHead when available (preserves historical
+        # behavior). Otherwise use our trl-free LMWithValueHead, which exposes the
+        # same `v_head` attr / 3-tuple `forward` contract that
+        # FSDPEngineWithValueHead.prepare_model_outputs depends on.
+        pass
 
     if type(model_config) in AutoModelForVision2Seq._model_mapping.keys():
         module_class = AutoModelForVision2Seq
@@ -670,9 +670,191 @@ def load_valuehead_model(local_path, torch_dtype, model_config, trust_remote_cod
     # vlm models
     if hasattr(model_config, "text_config"):
         ori_model.config.hidden_size = model_config.text_config.hidden_size
-    model = AutoModelForCausalLMWithValueHead.from_pretrained(ori_model)
-    patch_valuehead_model(model)
+
+    if is_trl_available():
+        from trl import AutoModelForCausalLMWithValueHead
+
+        model = AutoModelForCausalLMWithValueHead.from_pretrained(ori_model)
+        patch_valuehead_model(model)
+        return model
+
+    model = LMWithValueHead(ori_model, torch_dtype=torch_dtype)
     return model
+
+
+class LMWithValueHead(nn.Module):
+    """Trl-free value-head wrapper around an ``AutoModelForCausalLM``.
+
+    Mirrors the slice of trl's ``AutoModelForCausalLMWithValueHead`` API that
+    ``FSDPEngineWithValueHead.prepare_model_outputs`` actually depends on:
+
+    * Exposes ``v_head`` (a ``nn.Linear(hidden, 1, bias=False)``) at the top
+      level — ``hasattr(module, "v_head")`` is the dispatch flag verl uses.
+    * ``forward(...)`` returns a 3-tuple ``(logits, None, values)`` so
+      ``output[2]`` yields the per-token value tensor verl reads.
+    * ``save_pretrained`` delegates to the wrapped CausalLM, dropping the value
+      head — rollout engines (vLLM / sglang) want the original CausalLM key set.
+
+    The forward intentionally does NOT trigger the model's lm_head when the
+    base's forward already produces logits; we just reuse them. Per-token
+    values come from a value head fed by ``last_hidden_state``.
+    """
+
+    def __init__(self, pretrained_model: nn.Module, torch_dtype: Optional[torch.dtype] = None) -> None:
+        super().__init__()
+        self.pretrained_model = pretrained_model
+        # Mirror trl's attribute name. Some HF code paths probe ``config`` on
+        # the top-level module (PEFT, FSDP wrap policies, generation utilities).
+        self.config = pretrained_model.config
+        cfg = pretrained_model.config
+        # Multi-modal configs (e.g. Qwen3.5 ``Qwen3_5Config``) keep the LM
+        # hidden size on ``text_config``; load_valuehead_model already mirrors
+        # it onto the top-level config above, but we read defensively here too.
+        hidden_size = getattr(cfg, "hidden_size", None)
+        if hidden_size is None and hasattr(cfg, "text_config"):
+            hidden_size = cfg.text_config.hidden_size
+        if hidden_size is None:
+            raise AttributeError(
+                f"LMWithValueHead could not infer hidden_size from {type(cfg).__name__}; "
+                "expected `config.hidden_size` or `config.text_config.hidden_size`."
+            )
+        self.v_head = nn.Linear(hidden_size, 1, bias=False)
+        nn.init.zeros_(self.v_head.weight)
+        # Match the value head's dtype to the base model's parameter dtype so
+        # autocast doesn't silently materialize fp32 grads on a bf16 backbone.
+        target_dtype = torch_dtype
+        if target_dtype is None:
+            try:
+                target_dtype = next(pretrained_model.parameters()).dtype
+            except StopIteration:
+                target_dtype = torch.float32
+        self.v_head.to(dtype=target_dtype)
+        # Surface attributes that FSDP wrap policies / Trainer code paths
+        # discover via getattr on the top-level module.
+        for attr in ("_no_split_modules", "supports_gradient_checkpointing", "main_input_name"):
+            if hasattr(pretrained_model, attr):
+                setattr(self, attr, getattr(pretrained_model, attr))
+
+    # ----- delegation to the underlying CausalLM -----
+
+    def gradient_checkpointing_enable(self, *args, **kwargs) -> None:
+        if hasattr(self.pretrained_model, "gradient_checkpointing_enable"):
+            self.pretrained_model.gradient_checkpointing_enable(*args, **kwargs)
+
+    def gradient_checkpointing_disable(self) -> None:
+        if hasattr(self.pretrained_model, "gradient_checkpointing_disable"):
+            self.pretrained_model.gradient_checkpointing_disable()
+
+    def enable_input_require_grads(self) -> None:
+        if hasattr(self.pretrained_model, "enable_input_require_grads"):
+            self.pretrained_model.enable_input_require_grads()
+
+    def get_input_embeddings(self):
+        return self.pretrained_model.get_input_embeddings()
+
+    def get_output_embeddings(self):
+        return self.pretrained_model.get_output_embeddings()
+
+    def tie_weights(self) -> None:
+        if hasattr(self.pretrained_model, "tie_weights"):
+            self.pretrained_model.tie_weights()
+
+    def can_generate(self) -> bool:
+        # The wrapper itself isn't generative — values are not tokens.
+        return False
+
+    def save_pretrained(self, *args, **kwargs):
+        # Match trl: persist only the underlying CausalLM, drop the value head.
+        return self.pretrained_model.save_pretrained(*args, **kwargs)
+
+    # ----- forward -----
+
+    def forward(
+        self,
+        input_ids: Optional[torch.Tensor] = None,
+        attention_mask: Optional[torch.Tensor] = None,
+        position_ids: Optional[torch.Tensor] = None,
+        inputs_embeds: Optional[torch.Tensor] = None,
+        **kwargs,
+    ):
+        """Run the base ``CausalLM`` once and produce ``(logits, None, values)``.
+
+        ``values`` matches the base output's logit shape minus the vocab dim:
+        ``(B, T)`` in padded mode and ``(1, total_nnz)`` under remove-padding
+        — which is exactly what ``FSDPEngineWithValueHead.prepare_model_outputs``
+        expects (it does ``output[2].squeeze(0)`` for the rmpad branch).
+
+        We capture the backbone's last_hidden_state via a forward hook so we
+        do not require the base model to expose ``output_hidden_states=True``
+        through every monkey-patched forward variant in verl.
+        """
+        backbone = _locate_backbone(self.pretrained_model)
+        captured: dict[str, torch.Tensor] = {}
+
+        def _hook(_module, _inputs, output):
+            if isinstance(output, tuple):
+                captured["hidden"] = output[0]
+            elif hasattr(output, "last_hidden_state"):
+                captured["hidden"] = output.last_hidden_state
+            else:
+                # Some custom backbones return a single tensor.
+                captured["hidden"] = output
+
+        handle = backbone.register_forward_hook(_hook)
+        try:
+            base_out = self.pretrained_model(
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                inputs_embeds=inputs_embeds,
+                **kwargs,
+            )
+        finally:
+            handle.remove()
+
+        hidden = captured.get("hidden")
+        if hidden is None:
+            raise RuntimeError(
+                "LMWithValueHead could not capture backbone last_hidden_state. "
+                "This usually means base.forward bypassed the trunk module."
+            )
+
+        # Cast hidden to the v_head's parameter dtype to avoid mixed-precision
+        # surprises (the base may run in bf16 under autocast while the v_head
+        # is still in its parameter dtype).
+        v_dtype = self.v_head.weight.dtype
+        values = self.v_head(hidden.to(v_dtype)).squeeze(-1)
+        # Match the value tensor dtype to the base model's compute dtype, mirroring
+        # the convention used by verl's shared-actor-critic wrapper.
+        compute_dtype = next(self.pretrained_model.parameters()).dtype
+        if values.dtype != compute_dtype:
+            values = values.to(compute_dtype)
+
+        # Return a 3-tuple, matching trl's AutoModelForCausalLMWithValueHead.
+        # The middle slot (loss) is unused on our consumer path.
+        logits = getattr(base_out, "logits", None)
+        return (logits, None, values)
+
+
+def _locate_backbone(base: nn.Module) -> nn.Module:
+    """Return the trunk submodule that produces ``last_hidden_state``.
+
+    Most decoder-only HF models expose it as ``.model`` (Qwen, Llama, Mistral,
+    Gemma). GPT-2 / a few legacy archs use ``.transformer``. Multi-modal
+    archs (e.g. Qwen3.5 ConditionalGeneration) wrap the LM under ``.model``
+    too, but verl's monkey-patches reroute that ``.model`` to the inner
+    text trunk during forward — the hook still fires on the right module
+    because we attach to whatever ``.model`` is at hook-registration time
+    and the base.forward call delegates through it.
+    """
+    if hasattr(base, "model"):
+        return base.model
+    if hasattr(base, "transformer"):
+        return base.transformer
+    raise AttributeError(
+        f"Could not locate the transformer backbone on {type(base).__name__}; "
+        "expected attribute `.model` or `.transformer`."
+    )
 
 
 _architecture_to_auto_class = {

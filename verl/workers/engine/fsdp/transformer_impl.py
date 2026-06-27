@@ -256,19 +256,27 @@ class FSDPEngine(BaseEngine):
                     trust_remote_code=self.model_config.trust_remote_code,
                 )
             elif self.model_config.model_type == "actor_critic":
-                # Shared-backbone actor-critic: build a plain AutoModelForCausalLM,
-                # apply monkey patches on it (so fused-kernel / ulysses-SP / remove-padding
-                # patches stay class-level on the base CausalLM), then wrap it.
-                from transformers import AutoModelForCausalLM
-
+                # Shared-backbone actor-critic: build the same auto-class the
+                # plain language_model path uses, apply monkey patches on it
+                # (so fused-kernel / ulysses-SP / remove-padding patches stay
+                # class-level on the base CausalLM), then wrap it.
+                #
+                # Multi-modal archs (e.g. Qwen3_5ForConditionalGeneration) need
+                # AutoModelForImageTextToText so the training-side state_dict
+                # matches what the rollout side expects (vLLM's hf_to_vllm_mapper
+                # is keyed off the multi-modal HF naming). The
+                # ``get_hf_auto_model_class`` helper picks the right class.
                 from verl.models.shared_actor_critic import CausalLMWithValueHead
+                from verl.utils.model import get_hf_auto_model_class
 
                 _UNSUPPORTED_HF_MODEL_TYPES = {
                     "qwen2_5_vl",
                     "qwen2_vl",
                     "qwen3_vl",
                     "qwen3_vl_moe",
-                    "qwen3_5",
+                    # qwen3_5 dense is supported; the wrapper reads hidden_size
+                    # from text_config and the backbone hook still captures the
+                    # language_model trunk via base.model -> language_model.
                     "qwen3_5_moe",
                     "glm4v",
                     "kimi_vl",
@@ -279,7 +287,8 @@ class FSDPEngine(BaseEngine):
                     "in the first version; only dense decoder-only models are supported."
                 )
 
-                base = AutoModelForCausalLM.from_pretrained(
+                auto_class = get_hf_auto_model_class(hf_config=self.model_config.hf_config)
+                base = auto_class.from_pretrained(
                     pretrained_model_name_or_path=self.model_config.local_path,
                     torch_dtype=torch_dtype,
                     config=self.model_config.hf_config,

@@ -247,3 +247,80 @@ def test_forward_under_fused_kernel_patch_returns_log_probs_and_values():
         assert backbone_param.grad is not None and backbone_param.grad.abs().sum().item() > 0
     finally:
         type(base).forward = original_forward
+
+
+def test_multimodal_config_uses_text_config_hidden_size():
+    """Qwen3.5 ConditionalGeneration carries hidden_size on text_config, not at
+    the top level. The wrapper must pick that up — otherwise PPO_shared blows up
+    on Qwen3.5 with AttributeError before the first forward."""
+    HIDDEN = 48
+
+    class _TextCfg:
+        hidden_size = HIDDEN
+
+    class _Cfg:
+        # NO top-level hidden_size — multi-modal pattern.
+        text_config = _TextCfg()
+
+    class _LangModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.proj = torch.nn.Linear(HIDDEN, HIDDEN)
+
+        def forward(self, x):
+            return self.proj(x)
+
+    class _Composite(torch.nn.Module):
+        """Mimics Qwen3_5Model: holds both a vision tower (here just a Linear)
+        and a language_model trunk. The composite's forward calls the LM only."""
+
+        def __init__(self):
+            super().__init__()
+            self.visual = torch.nn.Linear(HIDDEN, HIDDEN)
+            self.language_model = _LangModel()
+
+        def forward(self, x):
+            return self.language_model(x)
+
+    class _Stub(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.config = _Cfg()
+            self.model = _Composite()
+            self.lm_head = torch.nn.Linear(HIDDEN, 32)
+
+        def forward(self, *, input_ids=None, inputs_embeds=None, **_):
+            x = inputs_embeds if inputs_embeds is not None else torch.zeros(
+                input_ids.shape[0], input_ids.shape[1], HIDDEN
+            )
+            hidden = self.model(x)
+            logits = self.lm_head(hidden)
+
+            class _Out:
+                pass
+
+            o = _Out()
+            o.logits = logits
+            return o
+
+    stub = _Stub()
+    wrapper = CausalLMWithValueHead(stub, value_head_init_std=0.02)
+    # value_head dim must come from text_config, not from a missing top-level field.
+    assert wrapper.value_head.weight.shape == (1, HIDDEN)
+
+    # get_backbone must dive into language_model so the hook fires on the LM
+    # trunk — not on the composite (which would mix vision in).
+    bb = get_backbone(stub)
+    assert bb is stub.model.language_model
+
+    inputs_embeds = torch.randn(2, 5, HIDDEN, requires_grad=True)
+    out, values = wrapper(inputs_embeds=inputs_embeds)
+    assert values.shape == (2, 5)
+
+    # Grad must reach the language_model trunk; vision tower must NOT receive
+    # grad (forward never touched it).
+    (values**2).mean().backward()
+    assert stub.model.language_model.proj.weight.grad is not None
+    assert stub.model.language_model.proj.weight.grad.abs().sum().item() > 0
+    # vision tower stayed off-graph
+    assert stub.model.visual.weight.grad is None or stub.model.visual.weight.grad.abs().sum().item() == 0

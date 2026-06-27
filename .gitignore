@@ -131,3 +131,6 @@ logs
 log
 outputs
 .history
+
+# local experiment scratch (runners, raw training logs, scratch checkpoints)
+experiments/

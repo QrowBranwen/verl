@@ -58,9 +58,20 @@ def get_backbone(base: nn.Module) -> nn.Module:
 
     Most decoder-only HF models expose the trunk as ``.model`` (Qwen, Llama,
     Mistral, Gemma, ...). GPT-2 and a few legacy archs use ``.transformer``.
+
+    Multi-modal HF models (e.g. ``Qwen3_5ForConditionalGeneration``) place a
+    composite ``Qwen3_5Model`` at ``.model`` that owns BOTH a text trunk
+    (``language_model``) and a vision tower (``visual``); the LM head is
+    fed by the text trunk only. We dive one extra step into ``language_model``
+    so the value head reads the same hidden states the LM head consumes.
     """
     if hasattr(base, "model"):
-        return base.model
+        backbone = base.model
+        # Multi-modal arch: prefer the text trunk that the LM head actually
+        # consumes; the composite ``base.model`` mixes vision in.
+        if hasattr(backbone, "language_model") and not hasattr(backbone, "layers"):
+            backbone = backbone.language_model
+        return backbone
     if hasattr(base, "transformer"):
         return base.transformer
     raise AttributeError(
@@ -105,7 +116,18 @@ class CausalLMWithValueHead(nn.Module):
         for attr in ("supports_gradient_checkpointing", "main_input_name"):
             if hasattr(base, attr):
                 setattr(self, attr, getattr(base, attr))
-        hidden_size = base.config.hidden_size
+        # Multi-modal HF configs (e.g. Qwen3.5 ConditionalGeneration) keep the
+        # LM hidden size on ``text_config``; fall back to that path so the
+        # value head matches the text trunk's hidden dimension.
+        hidden_size = getattr(base.config, "hidden_size", None)
+        if hidden_size is None and hasattr(base.config, "text_config"):
+            hidden_size = base.config.text_config.hidden_size
+        if hidden_size is None:
+            raise AttributeError(
+                f"CausalLMWithValueHead could not infer hidden_size from "
+                f"{type(base.config).__name__}; expected `config.hidden_size` "
+                "or `config.text_config.hidden_size`."
+            )
         self.value_head = nn.Linear(hidden_size, 1, bias=False)
         if value_head_init_std == 0.0:
             nn.init.zeros_(self.value_head.weight)
@@ -188,7 +210,9 @@ class CausalLMWithValueHead(nn.Module):
         captured: dict[str, torch.Tensor] = {}
 
         def _hook(_module, _inputs, output):
-            if isinstance(output, tuple):
+            if isinstance(output, torch.Tensor):
+                captured["hidden"] = output
+            elif isinstance(output, tuple):
                 captured["hidden"] = output[0]
             else:
                 # BaseModelOutputWithPast / -CrossAttentions etc.
